@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -46,7 +47,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 TOOL = "antigravity-region-fix"
-TOOL_VERSION = "1.5.0"
+TOOL_VERSION = "1.6.0"
 MANIFEST_SCHEMA = 1
 
 # --------------------------------------------------------------------------
@@ -1649,12 +1650,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------
-# Автопатч: переприменять патч после самообновления agy (systemd --user)
+# Автопатч: переприменять патч после самообновления agy
 # --------------------------------------------------------------------------
 
 AUTOPATCH_SERVICE = "antigravity-region-fix.service"
 AUTOPATCH_PATH_UNIT = "antigravity-region-fix.path"
 AUTOPATCH_TIMER = "antigravity-region-fix.timer"
+AUTOPATCH_LAUNCHD_LABEL = "com.sr9ch.antigravity-region-fix"
 AUTOPATCH_LOG_LIMIT = 512 * 1024
 AUTOPATCH_KEEP_BACKUPS = 3
 
@@ -1841,10 +1843,7 @@ def autopatch_install(args: argparse.Namespace) -> int:
     if os.name == "nt":
         return autopatch_install_windows(args)
     if sys.platform == "darwin":
-        err("autopatch ставит юниты systemd --user, а на macOS его нет")
-        print("на macOS используйте cron или launchd с той же командой:")
-        print("  */10 * * * * %s autopatch run" % self_hint())
-        return 2
+        return autopatch_install_darwin(args)
     targets = resolve(args)
     if not targets:
         err("agy не найден — нечего автоматически патчить")
@@ -1987,9 +1986,149 @@ def autopatch_uninstall_windows(args: argparse.Namespace) -> int:
     return 0
 
 
+def launch_agents_dir() -> Path:
+    return Path.home() / "Library" / "LaunchAgents"
+
+
+def autopatch_plist() -> Path:
+    return launch_agents_dir() / (AUTOPATCH_LAUNCHD_LABEL + ".plist")
+
+
+def render_launchd_plist(runner: Path, targets: Sequence[Path], minutes: int) -> str:
+    payload: Dict[str, object] = {
+        "Label": AUTOPATCH_LAUNCHD_LABEL,
+        "ProgramArguments": ["/bin/sh", str(runner)],
+        "RunAtLoad": True,
+        "WatchPaths": [str(Path(t).expanduser().resolve()) for t in targets],
+        "ProcessType": "Background",
+        "StandardOutPath": "/dev/null",
+        "StandardErrorPath": "/dev/null",
+    }
+    if minutes > 0:
+        payload["StartInterval"] = int(minutes) * 60
+    return plistlib.dumps(payload, fmt=plistlib.FMT_XML).decode("utf-8")
+
+
+def _launchctl(*args: str) -> Tuple[int, str]:
+    exe = shutil.which("launchctl") or "/bin/launchctl"
+    if not Path(exe).exists():
+        return 127, "launchctl не найден"
+    try:
+        proc = subprocess.run([exe, *args], check=False, timeout=60,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+    return proc.returncode, proc.stdout.decode("utf-8", "replace").strip()
+
+
+def _launchd_domain() -> str:
+    return "gui/%d" % os.getuid()
+
+
+def autopatch_install_darwin(args: argparse.Namespace) -> int:
+    targets = resolve(args)
+    if not targets:
+        err("agy не найден — нечего автоматически патчить")
+        return 2
+
+    module = Path(__file__).resolve()
+    runner = autopatch_runner()
+    atomic_write(runner, render_runner(module, sys.executable).encode("utf-8"), 0o755)
+
+    plist = autopatch_plist()
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(plist, render_launchd_plist(runner, targets, args.interval).encode("utf-8"), 0o644)
+
+    # Перезагружаем агента, если он уже был.
+    _launchctl("bootout", "%s/%s" % (_launchd_domain(), AUTOPATCH_LAUNCHD_LABEL))
+    rc, out = _launchctl("bootstrap", _launchd_domain(), str(plist))
+    if rc != 0:
+        rc, out = _launchctl("load", "-w", str(plist))
+    if rc != 0:
+        err("launchctl не загрузил агента: %s" % out)
+        err("включите вручную: launchctl bootstrap %s %s" % (_launchd_domain(), plist))
+        return 2
+
+    state = {
+        "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "targets": [str(t) for t in targets],
+        "interval_minutes": args.interval,
+        "module": str(module),
+        "python": sys.executable,
+        "backend": "launchd",
+        "label": AUTOPATCH_LAUNCHD_LABEL,
+        "plist": str(plist),
+        "failures": {},
+    }
+    save_autopatch_state(state)
+    autopatch_log("установлен автопатч (launchd): %s" % ", ".join(str(t) for t in targets))
+
+    ok("автопатч включён: LaunchAgent %s" % AUTOPATCH_LAUNCHD_LABEL)
+    print("  цели:    %s" % ", ".join(str(t) for t in targets))
+    print("  событие: изменение файла (WatchPaths) → мгновенный патч")
+    if args.interval > 0:
+        print("  таймер:  проверка каждые %d мин и при входе" % args.interval)
+    print("  plist:   %s" % plist)
+    print("  журнал:  %s" % autopatch_log_file())
+    print("  статус:  %s autopatch status" % self_hint())
+    return 0
+
+
+def autopatch_uninstall_darwin(args: argparse.Namespace) -> int:
+    _launchctl("bootout", "%s/%s" % (_launchd_domain(), AUTOPATCH_LAUNCHD_LABEL))
+    _launchctl("unload", "-w", str(autopatch_plist()))
+    plist = autopatch_plist()
+    if plist.exists():
+        try:
+            plist.unlink()
+        except OSError as exc:
+            err("не удалось удалить %s: %s" % (plist, exc))
+    runner = autopatch_runner()
+    if runner.exists():
+        try:
+            runner.unlink()
+        except OSError:
+            pass
+    try:
+        autopatch_record().unlink()
+    except OSError:
+        pass
+    autopatch_log("автопатч выключен")
+    ok("автопатч выключен")
+    print("патч в бинарнике остался; снять его: %s restore" % self_hint())
+    return 0
+
+
+def autopatch_status_darwin(state: Dict[str, object]) -> int:
+    plist = autopatch_plist()
+    installed = plist.is_file()
+    loaded = False
+    if installed:
+        rc, _out = _launchctl("print", "%s/%s" % (_launchd_domain(), AUTOPATCH_LAUNCHD_LABEL))
+        loaded = rc == 0
+    print("автопатч: %s (LaunchAgent %s)" %
+          ("установлен" if installed else "не установлен", AUTOPATCH_LAUNCHD_LABEL))
+    if state.get("installed_at"):
+        print("  установлен: %s" % state.get("installed_at"))
+    if installed:
+        print("  загружен:   %s" % ("да" if loaded else "нет"))
+        if state.get("interval_minutes"):
+            print("  период:     каждые %s мин" % state.get("interval_minutes"))
+        print("  plist:      %s" % plist)
+    _print_autopatch_targets(state)
+    _print_autopatch_tail(state)
+    if not installed:
+        print("включить: %s autopatch install" % self_hint())
+    elif not loaded:
+        print("загрузить: launchctl bootstrap %s %s" % (_launchd_domain(), plist))
+    return 0
+
+
 def autopatch_uninstall(args: argparse.Namespace) -> int:
     if os.name == "nt":
         return autopatch_uninstall_windows(args)
+    if sys.platform == "darwin":
+        return autopatch_uninstall_darwin(args)
     unit_dir = systemd_user_dir()
     for unit in (AUTOPATCH_PATH_UNIT, AUTOPATCH_TIMER):
         _systemctl("disable", "--now", unit)
@@ -2063,6 +2202,8 @@ def _print_autopatch_tail(state: Dict[str, object]) -> None:
 
 def autopatch_status(args: argparse.Namespace) -> int:
     state = load_autopatch_state()
+    if sys.platform == "darwin":
+        return autopatch_status_darwin(state)
     if os.name == "nt":
         rc, _out = _schtasks("/Query", "/TN", AUTOPATCH_TASK)
         installed = rc == 0
@@ -2316,7 +2457,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ap = sub.add_parser(
         "autopatch",
-        help="патчить автоматически после обновления agy (systemd --user)")
+        help="патчить автоматически после обновления agy (systemd/launchd/schtasks)")
     ap.add_argument("action", choices=["install", "uninstall", "status", "run"],
                     help="install — включить, uninstall — выключить, "
                          "status — показать, run — выполнить проверку сейчас")

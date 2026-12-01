@@ -2,6 +2,7 @@
 """Юнит-тесты для agy_region_fix (без записи в реальный бинарник)."""
 
 import os
+import plistlib
 import shutil
 import struct
 import sys
@@ -356,15 +357,40 @@ class AutopatchUnitTests(unittest.TestCase):
     def test_percent_escaped_for_systemd(self):
         self.assertEqual(fix._sd_quote("/tmp/100%"), '"/tmp/100%%"')
 
-    def test_install_refuses_on_macos(self):
-        tmp = Path(tempfile.mkdtemp(prefix="agy-units-"))
+    def test_install_registers_launch_agent(self):
+        tmp = Path(tempfile.mkdtemp(prefix="agy-launchd-"))
         self.addCleanup(shutil.rmtree, tmp, True)
+        agents = tmp / "LaunchAgents"
+        calls = []
+        saved = {}
         ns = type("A", (), {"interval": 10, "path": None, "all": False, "app": False})()
         with mock.patch.object(fix.sys, "platform", "darwin"), \
-             mock.patch.object(fix, "resolve", lambda a: [Path("/tmp/agy")]), \
-             mock.patch.object(fix, "systemd_user_dir", lambda: tmp):
-            self.assertEqual(fix.autopatch_install(ns), 2)
-        self.assertEqual(list(tmp.iterdir()), [])
+             mock.patch.object(fix, "resolve", lambda a: [tmp / "agy"]), \
+             mock.patch.object(fix, "state_dir", lambda: tmp), \
+             mock.patch.object(fix, "launch_agents_dir", lambda: agents), \
+             mock.patch.object(fix, "save_autopatch_state", lambda st: saved.update(st)), \
+             mock.patch.object(fix, "autopatch_log", lambda m: None), \
+             mock.patch.object(fix, "_launchctl",
+                               side_effect=lambda *a: (calls.append(a), (0, ""))[1]):
+            self.assertEqual(fix.autopatch_install(ns), 0)
+
+        plist = agents / (fix.AUTOPATCH_LAUNCHD_LABEL + ".plist")
+        self.assertTrue(plist.is_file())
+        payload = plistlib.loads(plist.read_bytes())
+        self.assertEqual(payload["Label"], fix.AUTOPATCH_LAUNCHD_LABEL)
+        self.assertEqual(payload["StartInterval"], 600)
+        self.assertEqual(payload["WatchPaths"], [str(tmp / "agy")])
+        self.assertEqual(payload["ProgramArguments"],
+                         ["/bin/sh", str(tmp / "autopatch-run.sh")])
+        self.assertTrue(payload["RunAtLoad"])
+        self.assertTrue(any(c and c[0] == "bootstrap" for c in calls))
+        self.assertEqual(saved["backend"], "launchd")
+
+    def test_launchd_plist_event_only(self):
+        text = fix.render_launchd_plist(Path("/tmp/run.sh"), [Path("/tmp/agy")], 0)
+        payload = plistlib.loads(text.encode("utf-8"))
+        self.assertNotIn("StartInterval", payload)
+        self.assertEqual(payload["WatchPaths"], ["/tmp/agy"])
 
     def test_runner_calls_autopatch_run(self):
         text = fix.render_runner(Path("/repo/agy_region_fix.py"), "/usr/bin/python3")

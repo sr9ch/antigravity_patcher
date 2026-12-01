@@ -375,8 +375,8 @@ py agy_region_fix.py autopatch uninstall
 
 ### 5.1 Автопатч (включён)
 
-Патчер умеет переприменять себя после каждого обновления — через user-юниты
-systemd:
+Патчер умеет переприменять себя после каждого обновления — средствами
+автозапуска ОС: systemd (Linux), launchd (macOS), Планировщик задач (Windows).
 
 ```bash
 ./agy-region-fix autopatch install     # включить (по умолчанию только CLI)
@@ -385,7 +385,7 @@ systemd:
 ./agy-region-fix autopatch uninstall   # выключить (патч в файле остаётся)
 ```
 
-Как это устроено:
+**Linux:** три user-юнита systemd.
 
 * `antigravity-region-fix.path` — `PathChanged=` + `PathModified=` на каждый
   целевой файл. Срабатывает и на атомарную подмену (`rename`), и на запись на
@@ -413,7 +413,7 @@ systemd:
 512 КБ). Состояние: `autopatch.json` рядом. Запуск от systemd виден ещё и в
 `journalctl --user -u antigravity-region-fix.service`.
 
-Если хочется совсем без systemd — тот же `autopatch run` можно вызывать из
+Если хочется совсем без автозапуска — тот же `autopatch run` можно вызывать из
 cron (`*/10 * * * *`) или из своей обёртки; разницы в поведении нет.
 
 **Windows:** `autopatch install` создаёт задачу Планировщика
@@ -424,18 +424,26 @@ cron (`*/10 * * * *`) или из своей обёртки; разницы в �
 10 минут после обновления, а если CLI в этот момент запущен — при следующем
 запуске задачи, когда файл уже свободен.
 
-**macOS:** systemd там нет, поэтому `autopatch install` рассчитан на Linux.
-На Mac используйте тот же `autopatch run` из `launchd` (StartInterval 600)
-или из cron:
+**macOS:** `autopatch install` создаёт LaunchAgent
+`~/Library/LaunchAgents/com.sr9ch.antigravity-region-fix.plist` и загружает его
+через `launchctl bootstrap gui/$(id -u)`:
 
-```bash
-# crontab -e
-*/10 * * * * /путь/к/agy-region-fix autopatch run
-```
+* `WatchPaths` — на каждый целевой файл: изменение бинарника (в том числе
+  атомарная подмена при обновлении) сразу запускает `autopatch run`;
+* `RunAtLoad` — проверка при входе;
+* `StartInterval` — страховка, по умолчанию 600 секунд (`--interval N`,
+  `0` — только `WatchPaths` и вход);
+* stdout/stderr уходят в `/dev/null`, содержательный журнал — тот же
+  `~/.local/share/antigravity-region-fix/autopatch.log`.
+
+Статус: `./agy-region-fix autopatch status` (показывает, загружен ли агент) или
+`launchctl print gui/$(id -u)/com.sr9ch.antigravity-region-fix`. Удаление:
+`autopatch uninstall` — делает `bootout` и удаляет plist.
 
 Учтите, что после патча внутри `.app` на macOS ещё и переподписывается бандл
-(`codesign`), поэтому автопатч приложения требует, чтобы Terminal/launchd
-имел доступ к `codesign` и записи в бандл.
+(`codesign`), поэтому автопатч приложения требует, чтобы launchd (или
+терминал, из которого запускали `patch`) имел доступ к `codesign` и записи
+в бандл.
 
 ### 5.2 Вручную
 
@@ -499,7 +507,7 @@ antigravity_patcher/
 ├── NOTICE                      # атрибуция upstream
 ├── README.md
 ├── ci/github-actions-tests.yml # готовый CI (включается вручную, см. шапку файла)
-└── tests/test_patcher.py       # 42 юнит-теста
+└── tests/test_patcher.py       # 43 юнит-теста
 
 ~/.local/share/antigravity-region-fix/
 ├── backups/<имя>-<версия>-<sha12>.orig (+ .json)
@@ -512,6 +520,9 @@ antigravity_patcher/
 ├── antigravity-region-fix.service
 ├── antigravity-region-fix.path
 └── antigravity-region-fix.timer
+
+~/Library/LaunchAgents/
+└── com.sr9ch.antigravity-region-fix.plist   # macOS
 ```
 
 Запуск тестов: `make test` (или `python3 tests/test_patcher.py`).
