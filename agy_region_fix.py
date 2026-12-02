@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 TOOL = "antigravity-region-fix"
-TOOL_VERSION = "1.6.0"
+TOOL_VERSION = "1.6.1"
 MANIFEST_SCHEMA = 1
 
 # --------------------------------------------------------------------------
@@ -684,8 +684,81 @@ def write_target(path: Path, data: bytes, mode: int) -> None:
         raise PatchError(_macos_write_hint(path, exc)) from exc
 
 
+TH32CS_SNAPPROCESS = 0x00000002
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _running_pids_windows(real: str) -> List[int]:
+    """PID'ы процессов с образом `real` на Windows (Toolhelp32)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    pids: List[int] = []
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        return pids
+    try:
+        entry = ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        found = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while found:
+            pid = int(entry.th32ProcessID)
+            if pid != os.getpid():
+                process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if process:
+                    try:
+                        image = ctypes.create_unicode_buffer(32768)
+                        size = wintypes.DWORD(len(image))
+                        if kernel32.QueryFullProcessImageNameW(
+                            process, 0, image, ctypes.byref(size)
+                        ):
+                            name = os.path.normcase(os.path.realpath(image.value))
+                            if name == real:
+                                pids.append(pid)
+                    finally:
+                        kernel32.CloseHandle(process)
+            found = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return pids
+
+
 def is_binary_running(path: Path) -> List[int]:
-    real = os.path.realpath(path)
+    real = os.path.normcase(os.path.realpath(path))
+    if os.name == "nt":
+        return _running_pids_windows(real)
+
     pids: List[int] = []
     proc = Path("/proc")
     if not proc.is_dir():
@@ -703,7 +776,7 @@ def is_binary_running(path: Path) -> List[int]:
             continue
         if target.endswith(" (deleted)"):
             target = target[: -len(" (deleted)")]
-        if os.path.realpath(target) == real:
+        if os.path.normcase(os.path.realpath(target)) == real:
             pids.append(pid)
     return pids
 
@@ -808,7 +881,7 @@ def app_targets() -> List[Path]:
     for c in candidates:
         if not c.is_file():
             continue
-        real = os.path.realpath(c)
+        real = os.path.normcase(os.path.realpath(c))
         if real in seen:
             continue
         seen.add(real)
@@ -816,17 +889,20 @@ def app_targets() -> List[Path]:
     return out
 
 
-def default_targets(all_targets: bool, include_apps: bool = False) -> List[Path]:
+def _default_candidates(home: Path, is_windows: bool, include_apps: bool,
+                        local_app_data: Optional[str]) -> List[Path]:
+    """Кандидаты без проверки существования (удобно тестировать)."""
     candidates: List[Path] = []
-    which = shutil.which("agy")
+    which = shutil.which("agy.exe" if is_windows else "agy")
     if which:
         candidates.append(Path(which))
-    home = Path.home()
     candidates.append(home / ".local" / "bin" / "agy")
     if sys.platform == "darwin":
         candidates.append(Path("/usr/local/bin/agy"))
         candidates.append(Path("/opt/homebrew/bin/agy"))
-    if os.name == "nt":
+    if is_windows:
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "agy" / "bin" / "agy.exe")
         candidates.extend([
             home / ".local" / "bin" / "agy.exe",
             home / ".local" / "bin" / "antigravity.exe",
@@ -838,14 +914,22 @@ def default_targets(all_targets: bool, include_apps: bool = False) -> List[Path]
         extra = shutil.which("antigravity")
         if extra:
             candidates.append(Path(extra))
-    if all_targets or include_apps:
+    if include_apps:
         candidates.extend(app_targets())
+    return candidates
+
+
+def default_targets(all_targets: bool, include_apps: bool = False) -> List[Path]:
+    candidates = _default_candidates(
+        Path.home(), os.name == "nt", bool(all_targets or include_apps),
+        os.environ.get("LOCALAPPDATA"),
+    )
     out: List[Path] = []
     seen = set()
     for c in candidates:
         if not c.exists() or not c.is_file():
             continue
-        real = os.path.realpath(c)
+        real = os.path.normcase(os.path.realpath(c))
         if real in seen:
             continue
         seen.add(real)

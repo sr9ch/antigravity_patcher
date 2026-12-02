@@ -556,5 +556,22 @@ class WindowsAutopatchTests(unittest.TestCase):
         self.assertEqual(state["interval_minutes"], 7)
 
 
+
+class WindowsTargetTests(unittest.TestCase):
+    def test_localappdata_agy_bin_is_found(self):
+        tmp = Path(tempfile.mkdtemp(prefix="agy-win-targets-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home = tmp / "home"
+        (home / ".local" / "bin").mkdir(parents=True)
+        local = tmp / "Local"
+        exe = local / "agy" / "bin" / "agy.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"MZ" + b"\x00" * 32)
+
+        with mock.patch.object(fix.shutil, "which", lambda name: None):
+            candidates = fix._default_candidates(home, True, False, str(local))
+
+        self.assertIn(exe, candidates)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
