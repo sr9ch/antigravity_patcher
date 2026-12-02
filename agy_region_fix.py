@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 TOOL = "antigravity-region-fix"
-TOOL_VERSION = "1.6.1"
+TOOL_VERSION = "1.6.2"
 MANIFEST_SCHEMA = 1
 
 # --------------------------------------------------------------------------
@@ -1661,6 +1661,8 @@ def probe_model(path: Path, model_id: str, timeout: int) -> Tuple[bool, str]:
     if proc.returncode == 0:
         return True, "OK"
     text = proc.stdout.decode("utf-8", "replace")
+    if "AI credits balance is too low" in text:
+        return False, "AI credits balance is too low (баланс аккаунта)"
     m = re.search(r'"short_error":"(.*?)"', text)
     detail = m.group(1) if m else (text.strip().splitlines()[-1] if text.strip() else "")
     return False, detail[:180] or ("код %d" % proc.returncode)
@@ -1668,7 +1670,12 @@ def probe_model(path: Path, model_id: str, timeout: int) -> Tuple[bool, str]:
 
 # Порядок предпочтения при выборе модели по умолчанию: сначала не-Gemini,
 # потому что Gemini-эндпоинт первым упирается в региональный отказ.
-MODEL_PREFERENCE = ("claude-sonnet-4-6", "claude-opus-4-6-thinking", "gpt-oss-120b-medium")
+MODEL_PREFERENCE = (
+    "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5-medium",
+    "claude-opus-5-5-high",
+    "claude-opus-5-5-medium",
+)
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1689,8 +1696,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             _c("OK  ", "32") if good else _c("FAIL", "31"), model_id, name, "" if good else detail))
     working = [r for r in results if r[2]]
     if not working:
-        err("ни одна модель не ответила: ограничение действует и на сервере.")
-        err("локальный патч в этом случае не поможет — нужен регион, который Google поддерживает.")
+        credits = [r for r in results if "AI credits" in r[3]]
+        if credits:
+            err("ни одна модель не ответила: у аккаунта закончились AI credits.")
+            err("это не регион и не проблема патча — пополните баланс или "
+                "смените тариф/аккаунт.")
+            return 1
+        quota = [r for r in results if "RESOURCE_EXHAUSTED" in r[3] or " 429" in r[3]]
+        if quota:
+            err("ни одна модель не ответила; для %d из них сервер вернул 429 "
+                "(RESOURCE_EXHAUSTED — квота/лимит)." % len(quota))
+            err("это не региональный отказ и не лечится патчем: дождитесь "
+                "восстановления квоты или смените тариф/аккаунт.")
+        else:
+            err("ни одна модель не ответила: ограничение действует и на сервере.")
+            err("локальный патч в этом случае не поможет — нужен регион, "
+                "который Google поддерживает.")
         return 1
 
     chosen = None

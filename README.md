@@ -469,7 +469,7 @@ cron (`*/10 * * * *`) или из своей обёртки; разницы в �
 | Исходное состояние | `agy -p "Reply with exactly OK"` | ошибка eligibility, exit 1 |
 | Патч | `./agy-region-fix patch` | cli @ 0x9d09c12, hub @ 0x9639eea |
 | Запуск | `agy --version` | `1.5.14` |
-| Модели | `agy models` | Gemini 3.8 Flash, Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B |
+| Модели | `agy models` | Gemini 4 Neon / Carbon / Hydrogen, Orchestrator, Claude Opus 5.5, Claude Sonnet 5.5 |
 | Запрос 1 | `agy -p "Reply with exactly OK"` | `OK`, exit 0 |
 | Запрос 2 | `agy -p "Compute 17*23..."` | `391`, exit 0 |
 | Запрос 3 | `agy -p "почему небо синее?"` | развёрнутый ответ по-русски, exit 0 |
@@ -484,7 +484,7 @@ cron (`*/10 * * * *`) или из своей обёртки; разницы в �
 | Оригинал | запуск приложения | экран «Welcome to Antigravity / Continue with Google», сессия не принимается |
 | Патч | `./agy-region-fix --app patch` | hub @ 0x770848a |
 | Запуск | приложение | «Hi <имя>», авторизация подхватилась сама |
-| Модели | список моделей в UI | Gemini 3.8 Flash (High/Medium/Low), Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B |
+| Модели | список моделей в UI | Gemini 4 Neon / Carbon / Hydrogen (High/Medium/Low/XHigh), Orchestrator (Neon/Carbon/Argon), Claude Opus 5.5 и Claude Sonnet 5.5 (Low/Medium/High) |
 | Запрос 1 | «Reply with exactly OK» | `OK` |
 | Запрос 2 | «Compute 17*23…» | `391` |
 
@@ -542,8 +542,9 @@ antigravity_patcher/
 * Gemini-семейство с российского IP сервер режет стабильно — приходит
   `400 FAILED_PRECONDITION`, и клиентский патч этого не меняет;
 * Claude без VPN работает **не всегда**: иногда отвечает, иногда получает
-  серверный отказ. Это не свойство патча, а решение Google на своей стороне;
-* GPT-OSS на проверенном IP отвечал.
+  серверный отказ. Если вместо ответа пишет `AI credits balance is too low` —
+  это баланс аккаунта, а не регион и не патч;
+* GPT-OSS из текущего списка моделей убрали — его больше нет в `agy models`.
 
 Если Google отклонит модельный запрос, это видно как серверная ошибка 400/403;
 в таком случае ограничение находится на стороне сервера и локальным патчем
@@ -584,7 +585,7 @@ tail -40 ~/.gemini/antigravity-cli/log/cli-*.log
 | `400 FAILED_PRECONDITION`, «User location is not supported for the API use» **только на Gemini** | сервер режет это семейство по IP, остальные работают | `./agy-region-fix doctor` покажет, что отвечает; модель по умолчанию не меняется |
 | `400 FAILED_PRECONDITION` на всех моделях | **серверный** отказ по IP/аккаунту | локальным патчем не решается |
 | `403 PERMISSION_DENIED` | **серверные** права/регион аккаунта | локальным патчем не решается |
-| `429` / quota exceeded | лимиты тарифа | подождать/сменить модель |
+| `429` / quota exceeded | лимиты тарифа или закончились AI credits | пополнить баланс, подождать или сменить тариф |
 | `context deadline exceeded` | сеть, DNS, IPv6 | см. 9.5 |
 | «You are not signed in» / просит войти | истекла сессия | войдите заново в `agy`; см. 9.4 |
 | Приложение показывает Welcome, хотя `agy` работает | не пропатчен `language_server` | `./agy-region-fix --app patch` |
@@ -636,10 +637,11 @@ tail -40 ~/.gemini/antigravity-cli/log/cli-*.log
      `400 FAILED_PRECONDITION` на `streamGenerateContent` — ограничение уже
      серверное. Патч его не обходит, и это не лечится клиентом.
      Блокировка может быть по конкретному семейству: Gemini обычно режется
-     по IP, Claude без VPN отвечает не всегда, GPT-OSS на проверенном IP
-     работал. `./agy-region-fix doctor` покажет, что отвечает сейчас. Модель по
+     по IP, Claude без VPN отвечает не всегда, GPT-OSS из списка убрали.
+     Отдельно бывает `429 RESOURCE_EXHAUSTED` — это квота/лимит, не регион.
+     `./agy-region-fix doctor` покажет, что отвечает сейчас. Модель по
      умолчанию при этом менять не нужно — достаточно запускать нужную явно:
-     `agy --model claude-sonnet-4-6 -p "..."`.
+     `agy --model claude-sonnet-5-5-high -p "..."`.
    * Если ошибок нет и приходит ответ модели — всё работает.
 
 3. Проверьте, не обновился ли бинарник между патчем и запуском:
