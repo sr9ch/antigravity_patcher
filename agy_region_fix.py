@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 TOOL = "antigravity-region-fix"
-TOOL_VERSION = "1.6.2"
+TOOL_VERSION = "1.6.3"
 MANIFEST_SCHEMA = 1
 
 # --------------------------------------------------------------------------
@@ -454,17 +454,22 @@ GATES: Tuple[Gate, ...] = (
         key="hub",
         label="IDE/hub auth validator (hasValidAuth)",
         arch="x64",
+        # Смещение стека менялось между сборками: [rsp+0x70] до 1.5.22,
+        # [rsp+0x78] в 1.5.25 и language_server 2.38. Байт смещения — wildcard,
+        # поэтому одна сигнатура покрывает обе раскладки и будущие сдвиги.
         original=[
             Lit(b"\x80\x78\x08\x00\x74"), Wild(1),
-            Lit(b"\x48\x8b\x54\x24\x70\x48\x89\x50\x60"),
+            Lit(b"\x48\x8b\x54\x24"), Wild(1),
+            Lit(b"\x48\x89\x50\x60"),
         ],
         patched=[
             Lit(b"\xc6\x40\x08\x01\x90\x90"),
-            Lit(b"\x48\x8b\x54\x24\x70\x48\x89\x50\x60"),
+            Lit(b"\x48\x8b\x54\x24"), Wild(1),
+            Lit(b"\x48\x89\x50\x60"),
         ],
         fix=b"\xc6\x40\x08\x01\x90\x90",
         fix_offset=0,
-        note="проверено на 1.5.13–1.5.17 (Linux), IDE 1.5.2 и Windows 1.5.17",
+        note="1.5.13–1.5.25 (Linux/macOS/Windows), IDE 1.5.2, language_server 2.38",
     ),
     Gate(
         key="cli-arm64",
@@ -1007,7 +1012,10 @@ def ensure_writable(path: Path) -> None:
 def find_backup(path: Path, version: Optional[str] = None,
                 explicit: Optional[Path] = None) -> Tuple[Path, dict]:
     if explicit is not None:
-        manifest = explicit.with_suffix(explicit.suffix + ".json")
+        if explicit.name.endswith(".orig"):
+            manifest = explicit.with_name(explicit.name[:-5] + ".json")
+        else:
+            manifest = explicit.with_suffix(explicit.suffix + ".json")
         if not explicit.is_file() or not manifest.is_file():
             raise PatchError("резервная копия или манифест не найдены: %s" % explicit)
         return explicit, json.loads(manifest.read_text("utf-8"))

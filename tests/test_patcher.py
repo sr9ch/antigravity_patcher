@@ -30,6 +30,13 @@ HUB_SIG = (
     b"\x48\x8b\x54\x24\x70\x48\x89\x50\x60"
 )
 
+# 1.5.25 / language_server 2.38: смещение стека сдвинулось на +8.
+HUB_SIG_238 = (
+    b"\x80\x78\x08\x00\x74\x0a"
+    b"\x48\x8b\x54\x24\x78\x48\x89\x50\x60"
+    b"\x48\x8b\x94\x24\x80\x00\x00\x00\x48\x89\x50\x68"
+)
+
 
 def gate_states(data: bytes):
     return fix.scan_gates(data, ((0, len(data)),), fix.GATES)
@@ -56,6 +63,18 @@ class GateScanTests(unittest.TestCase):
 
         # повторное применение ничего не меняет
         self.assertEqual(fix.apply_gates(data, gate_states(bytes(data))), [])
+
+    def test_hub_matches_old_and_new_stack_layouts(self):
+        for sig in (HUB_SIG, HUB_SIG_238):
+            data = b"\x00" * 16 + sig + b"\x00" * 16
+            states = {s.gate.key: s for s in gate_states(data)}
+            self.assertEqual(states["hub"].state, "original")
+
+            buf = bytearray(data)
+            changed = fix.apply_gates(buf, list(states.values()))
+            self.assertEqual([c.gate.key for c in changed], ["hub"])
+            after = {s.gate.key: s for s in gate_states(bytes(buf))}
+            self.assertEqual(after["hub"].state, "patched")
 
     def test_ambiguous_signature_rejected(self):
         data = b"\x00" * 4 + CLI_SIG + b"\x00" * 4 + CLI_SIG
