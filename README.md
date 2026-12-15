@@ -5,11 +5,11 @@ Antigravity для Linux, macOS и Windows. Снимает клиентскую 
 у уже авторизованного Google-аккаунта; серверные проверки остаются на стороне
 Google.
 
-Проверено на `agy 1.5.13`–`1.5.25`, Fedora Linux 45, x86-64, аккаунт с
+Проверено на `agy 1.5.13`–`1.5.31`, Fedora Linux 45, x86-64, аккаунт с
 обычной consumer-авторизацией. Поддержка macOS (Mach-O, включая
 universal-бинарники) реализована и покрыта юнит-тестами, но на реальном Mac
 ещё не прогонялась — см. раздел 3.1. Windows (PE32+ x64 и arm64) проверен на
-официальных сборках 1.5.17 и 1.5.25 из GitHub Releases: сигнатуры найдены и патч
+официальных сборках 1.5.17, 1.5.25 и 1.5.31 из GitHub Releases: сигнатуры найдены и патч
 применяется, но запуск пропатченного `.exe` на Windows не проверялся — см.
 раздел 3.2.
 
@@ -171,7 +171,7 @@ cd ~/Проекты/antigravity-region-fix
 
 * `~/.local/opt/antigravity-app/Antigravity-x64/resources/bin/language_server`
   — Go-бэкенд приложения «Google Antigravity App» (версия берётся из
-  `resources/app.asar`, сейчас 2.38.0). Патчится гейт `hasValidAuth`
+  `resources/app.asar`, 2.38+). Патчится гейт `hasValidAuth`
   (`PersonalAuthValidator.Validate`).
 * `~/.gemini/bin/agy` — hub-бэкенд, который использует расширение `agy`
   в Antigravity IDE (1.5.2). Патчатся оба гейта.
@@ -276,7 +276,7 @@ codesign --force --deep --sign - --options=0 /Applications/Antigravity.app
 подписанного бинарника.
 
 **Проверка сигнатур на Mac.** arm64-сигнатуры взяты из upstream, а затем
-подтверждены на Windows arm64 1.5.17 (PE), Linux arm64 и macOS arm64 1.5.25. На реальном
+подтверждены на Windows arm64 1.5.17 (PE), Linux arm64 и macOS arm64 1.5.25 и 1.5.31. На реальном
 Apple Silicon запуск всё ещё не проверялся. Первый запуск на Mac:
 
 ```bash
@@ -314,7 +314,7 @@ py agy_region_fix.py --path "$env:USERPROFILE\.local\bin\agy.exe" status
 py agy_region_fix.py --path "C:\Tools\Antigravity\antigravity.exe" patch
 ```
 
-Что проверено на официальных сборках 1.5.17 и 1.5.25 (`agy_cli_windows_x64.zip` и
+Что проверено на официальных сборках 1.5.17, 1.5.25 и 1.5.31 (`agy_cli_windows_x64.zip` и
 `agy_cli_windows_arm64.zip` с GitHub Releases):
 
 * обе сигнатуры (`cli`, `hub`) находятся **ровно по одному разу** и в x64,
@@ -508,7 +508,7 @@ antigravity_patcher/
 ├── NOTICE                      # атрибуция upstream
 ├── README.md
 ├── ci/github-actions-tests.yml # готовый CI (включается вручную, см. шапку файла)
-└── tests/test_patcher.py       # 45 юнит-тестов
+└── tests/test_patcher.py       # 48 юнит-тестов
 
 ~/.local/share/antigravity-region-fix/
 ├── backups/<имя>-<версия>-<sha12>.orig (+ .json)
@@ -823,9 +823,14 @@ tail -50 ~/.gemini/antigravity-cli/log/cli-*.log
   в этом проекте.
 * Официальное: [google-antigravity/antigravity-cli](https://github.com/google-antigravity/antigravity-cli),
   [antigravity.google/docs](https://antigravity.google/docs/).
-* Версии, на которых сверены сигнатуры: CLI 1.5.13–1.5.25 (Linux x86-64,
-  macOS x64/arm64, Linux arm64), 1.5.17 и 1.5.25 (Windows PE x64);
-  бэкенд IDE 1.5.2 и 1.5.20; приложение 2.29.0 и 2.38.0 (language_server).
-* В 1.5.25 и language_server 2.38.0 компилятор сдвинул stack-смещение в
-  `hasValidAuth` (`rsp+0x70` → `rsp+0x78`); сигнатура hub теперь с wildcard
-  на этом байте и покрывает обе раскладки.
+* Версии, на которых сверены сигнатуры: CLI 1.5.13–1.5.31 (Linux, macOS и
+  Windows, x64 и arm64), бэкенд IDE 1.5.2 и 1.5.20; приложение 2.29.0–2.40+
+  (language_server).
+* В 1.5.25 и language_server 2.38.0 стек-смещение в `hasValidAuth` сдвинулось
+  (`rsp+0x70` → `rsp+0x78`), а в 1.5.31 загрузка пошла через SIB (`rsp+0x88`).
+  Сигнатура hub проверяет контекст (`cmp [rax+8],0; je` + записи `+0x60/+0x68`)
+  и не зависит от кодировки загрузки.
+* В 1.5.31 x64-гейт CLI потерял выравнивающий NOP после `mov rax,rcx`, а
+  arm64-гейты сменили регистры (`w2`→`w3`, `w3`→`w4`). Добавлены отдельные
+  сигнатуры `cli-arm64-31` и `hub-arm64-31`; старые сборки продолжают
+  матчиться прежними.

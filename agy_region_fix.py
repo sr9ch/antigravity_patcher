@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 TOOL = "antigravity-region-fix"
-TOOL_VERSION = "1.6.3"
+TOOL_VERSION = "1.6.4"
 MANIFEST_SCHEMA = 1
 
 # --------------------------------------------------------------------------
@@ -425,51 +425,63 @@ def _cli_arm64_context(data: bytes, offset: int) -> bool:
     return (w1 & 0xFF00001F) == 0xB5000001 and (w0 & 0xFF00001F) == 0xB4000000
 
 
+
+def _cli_x64_context(data: bytes, offset: int) -> bool:
+    """После сигнатуры CLI должен идти вызов (иногда через NOP-выравнивание)."""
+    tail = data[offset + 22:offset + 24]
+    return tail[:1] == b"\xe8" or tail == b"\x90\xe8"
+
+
+def _hub_x64_context(data: bytes, offset: int) -> bool:
+    """Рядом с cmp/je должны быть сохранения полей +0x60 и +0x68.
+
+    Смещение стека и способ загрузки меняются между сборками
+    ([rsp+0x70] / [rsp+0x78] / [rsp+0x88], disp8 или SIB disp32),
+    поэтому проверяем только хвост с записями в объект.
+    """
+    window = data[offset + 6:offset + 6 + 24]
+    return b"\x48\x89\x50\x60" in window and b"\x48\x89\x50\x68" in window
+
 GATES: Tuple[Gate, ...] = (
     Gate(
         key="cli",
         label="CLI eligibility screen (handleAuthResult)",
         arch="x64",
+        # В 1.5.31 после mov rax,rcx пропал выравнивающий NOP и изменились
+        # сохранения регистров; сама проверка (test rcx,rcx / cmp [rcx+8],0)
+        # осталась той же. NOP и хвост вызова проверяет accept.
         original=[
             Lit(b"\x48\x85\xc9\x0f\x84"), Wild(4),
             Lit(b"\x80\x79\x08\x00\x0f\x85"), Wild(4),
-            Lit(b"\x48\x89\xc8\x90\xe8"), Wild(4),
-            Lit(b"\x48\x89\x84\x24\xe0\x00\x00\x00"),
-            Lit(b"\x48\x89\x9c\x24\xe8\x00\x00\x00"),
-            Lit(b"\x48\x89\x8c\x24\xf0\x00\x00\x00"),
+            Lit(b"\x48\x89\xc8"),
         ],
         patched=[
             Lit(b"\x48\x85\xc9\x0f\x84"), Wild(4),
             Lit(b"\x48\x85\xc9\x90\x0f\x85"), Wild(4),
-            Lit(b"\x48\x89\xc8\x90\xe8"), Wild(4),
-            Lit(b"\x48\x89\x84\x24\xe0\x00\x00\x00"),
-            Lit(b"\x48\x89\x9c\x24\xe8\x00\x00\x00"),
-            Lit(b"\x48\x89\x8c\x24\xf0\x00\x00\x00"),
+            Lit(b"\x48\x89\xc8"),
         ],
         fix=b"\x48\x85\xc9\x90",
         fix_offset=9,
-        note="проверено на 1.5.13–1.5.17 (Linux) и 1.5.17 (Windows PE)",
+        accept=_cli_x64_context,
+        note="1.5.13–1.5.31 (Linux/macOS/Windows x64)",
     ),
     Gate(
         key="hub",
         label="IDE/hub auth validator (hasValidAuth)",
         arch="x64",
-        # Смещение стека менялось между сборками: [rsp+0x70] до 1.5.22,
-        # [rsp+0x78] в 1.5.25 и language_server 2.38. Байт смещения — wildcard,
-        # поэтому одна сигнатура покрывает обе раскладки и будущие сдвиги.
+        # Загрузка со стека менялась: [rsp+0x70]/[rsp+0x78] через disp8 и
+        # [rsp+0x88] через SIB disp32 (1.5.31, language_server 2.40+).
+        # Проверяем только cmp/je и хвост с записями +0x60/+0x68.
         original=[
             Lit(b"\x80\x78\x08\x00\x74"), Wild(1),
-            Lit(b"\x48\x8b\x54\x24"), Wild(1),
-            Lit(b"\x48\x89\x50\x60"),
         ],
         patched=[
             Lit(b"\xc6\x40\x08\x01\x90\x90"),
-            Lit(b"\x48\x8b\x54\x24"), Wild(1),
-            Lit(b"\x48\x89\x50\x60"),
         ],
         fix=b"\xc6\x40\x08\x01\x90\x90",
         fix_offset=0,
-        note="1.5.13–1.5.25 (Linux/macOS/Windows), IDE 1.5.2, language_server 2.38",
+        accept=_hub_x64_context,
+        note="1.5.13–1.5.31, IDE 1.5.2, language_server 2.29–2.40",
     ),
     Gate(
         key="cli-arm64",
@@ -513,6 +525,40 @@ GATES: Tuple[Gate, ...] = (
         fix_offset=0,
         verified=True,
         note="найдено в Windows arm64 1.5.17; запуск на arm64 не проверялся",
+    ),
+    Gate(
+        key="cli-arm64-31",
+        label="CLI eligibility screen (arm64, 1.5.31+)",
+        arch="arm64",
+        # ldrb w3,[x0,#8] ; tbnz w3,#0 ; ldr x26,[sp] ; ldr x0,[x26] ; blr x0
+        original=[
+            Lit(b"\x03\x20\x40\x39"),
+            Lit(b"\x63\x0f\x00\x37\xfa\xbb\x40\xf9\x40\x03\x40\xf9\x00\x00\x3f\xd6"),
+        ],
+        patched=[
+            Lit(b"\x23\x00\x80\x52"),
+            Lit(b"\x63\x0f\x00\x37\xfa\xbb\x40\xf9\x40\x03\x40\xf9\x00\x00\x3f\xd6"),
+        ],
+        fix=b"\x23\x00\x80\x52",
+        fix_offset=0,
+        note="1.5.31: Linux/macOS/Windows arm64",
+    ),
+    Gate(
+        key="hub-arm64-31",
+        label="IDE/hub auth validator (arm64, 1.5.31+)",
+        arch="arm64",
+        # ldrb w4,[x3,#8] ; tbz w4,#0 ; ldp x4,x5,[sp,#0x98] ; stp x4,x5,[x3,#0x60]
+        original=[
+            Lit(b"\x64\x20\x40\x39"),
+            Lit(b"\xa4\x01\x00\x36\xe4\x97\x49\xa9\x64\x14\x06\xa9"),
+        ],
+        patched=[
+            Lit(b"\x24\x00\x80\x52\x64\x20\x00\x39"),
+            Lit(b"\xe4\x97\x49\xa9\x64\x14\x06\xa9"),
+        ],
+        fix=b"\x24\x00\x80\x52\x64\x20\x00\x39",
+        fix_offset=0,
+        note="1.5.31: Linux/macOS/Windows arm64",
     ),
 )
 

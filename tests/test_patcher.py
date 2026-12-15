@@ -28,6 +28,7 @@ CLI_SIG = (
 HUB_SIG = (
     b"\x80\x78\x08\x00\x74\x0a"
     b"\x48\x8b\x54\x24\x70\x48\x89\x50\x60"
+    b"\x48\x8b\x54\x24\x78\x48\x89\x50\x68"
 )
 
 # 1.5.25 / language_server 2.38: смещение стека сдвинулось на +8.
@@ -36,6 +37,23 @@ HUB_SIG_238 = (
     b"\x48\x8b\x54\x24\x78\x48\x89\x50\x60"
     b"\x48\x8b\x94\x24\x80\x00\x00\x00\x48\x89\x50\x68"
 )
+
+# 1.5.31 / language_server 2.40: [rsp+0x88] через SIB disp32.
+HUB_SIG_31 = (
+    b"\x80\x78\x08\x00\x74\x3e"
+    b"\x48\x8b\x94\x24\x88\x00\x00\x00\x48\x89\x50\x60"
+    b"\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x68"
+)
+
+# 1.5.31: после mov rax,rcx пропал NOP-выравниватель перед call.
+CLI_SIG_31 = (
+    b"\x48\x85\xc9\x0f\x84\x11\x22\x33\x44"
+    b"\x80\x79\x08\x00\x0f\x85\x55\x66\x77\x88"
+    b"\x48\x89\xc8\xe8\x99\xaa\xbb\xcc"
+)
+
+ARM_CLI_31 = bytes.fromhex("03204039630f0037fabb40f9400340f900003fd6")
+ARM_HUB_31 = bytes.fromhex("64204039a4010036e49749a9641406a9")
 
 
 def gate_states(data: bytes):
@@ -75,6 +93,28 @@ class GateScanTests(unittest.TestCase):
             self.assertEqual([c.gate.key for c in changed], ["hub"])
             after = {s.gate.key: s for s in gate_states(bytes(buf))}
             self.assertEqual(after["hub"].state, "patched")
+
+    def test_cli_without_nop_is_patched(self):
+        data = b"\x00" * 8 + CLI_SIG_31 + b"\x00" * 8
+        states = {s.gate.key: s for s in gate_states(data)}
+        self.assertEqual(states["cli"].state, "original")
+
+        buf = bytearray(data)
+        changed = fix.apply_gates(buf, list(states.values()))
+        self.assertEqual([c.gate.key for c in changed], ["cli"])
+        after = {s.gate.key: s for s in gate_states(bytes(buf))}
+        self.assertEqual(after["cli"].state, "patched")
+
+    def test_hub_sib_layout_is_patched(self):
+        data = b"\x00" * 16 + HUB_SIG_31 + b"\x00" * 16
+        states = {s.gate.key: s for s in gate_states(data)}
+        self.assertEqual(states["hub"].state, "original")
+
+        buf = bytearray(data)
+        changed = fix.apply_gates(buf, list(states.values()))
+        self.assertEqual([c.gate.key for c in changed], ["hub"])
+        after = {s.gate.key: s for s in gate_states(bytes(buf))}
+        self.assertEqual(after["hub"].state, "patched")
 
     def test_ambiguous_signature_rejected(self):
         data = b"\x00" * 4 + CLI_SIG + b"\x00" * 4 + CLI_SIG
@@ -201,6 +241,19 @@ class MachOTests(unittest.TestCase):
         fix.apply_gates(data, states)
         after = fix.scan_binary(fix.parse_binary(bytes(data)), bytes(data))
         self.assertEqual(after[0].state, "patched")
+
+    def test_arm64_1531_gates_roundtrip(self):
+        blob = macho_thin(CPU_ARM64, b"\x00" * 8 + ARM_CLI_31 + b"\x00" * 8 + ARM_HUB_31)
+        info = fix.parse_binary(blob)
+        states = fix.scan_binary(info, blob)
+        found = {s.gate.key: s.state for s in states if s.state != "absent"}
+        self.assertEqual(found, {"cli-arm64-31": "original", "hub-arm64-31": "original"})
+
+        buf = bytearray(blob)
+        changed = fix.apply_gates(buf, states)
+        self.assertEqual({c.gate.key for c in changed}, {"cli-arm64-31", "hub-arm64-31"})
+        after = {s.gate.key: s.state for s in fix.scan_binary(info, bytes(buf)) if s.state != "absent"}
+        self.assertEqual(after, {"cli-arm64-31": "patched", "hub-arm64-31": "patched"})
 
     def test_arm64_gate_requires_pointer_checks(self):
         # без контекста (cbnz x1; cbz x0) сигнатура игнорируется
