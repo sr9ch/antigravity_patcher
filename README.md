@@ -5,11 +5,11 @@ Antigravity для Linux, macOS и Windows. Снимает клиентскую 
 у уже авторизованного Google-аккаунта; серверные проверки остаются на стороне
 Google.
 
-Проверено на `agy 1.5.13`–`1.5.31`, Fedora Linux 45, x86-64, аккаунт с
+Проверено на `agy 1.5.13`–`1.6.6`, Fedora Linux 45, x86-64, аккаунт с
 обычной consumer-авторизацией. Поддержка macOS (Mach-O, включая
 universal-бинарники) реализована и покрыта юнит-тестами, но на реальном Mac
 ещё не прогонялась — см. раздел 3.1. Windows (PE32+ x64 и arm64) проверен на
-официальных сборках 1.5.17, 1.5.25 и 1.5.31 из GitHub Releases: сигнатуры найдены и патч
+официальных сборках 1.5.17, 1.5.25, 1.5.31 и 1.6.6 из GitHub Releases: сигнатуры найдены и патч
 применяется, но запуск пропатченного `.exe` на Windows не проверялся — см.
 раздел 3.2.
 
@@ -19,7 +19,7 @@ universal-бинарники) реализована и покрыта юнит-
 git clone https://github.com/sr9ch/antigravity_patcher.git
 cd antigravity_patcher
 
-make test        # 22 юнит-теста; установленный agy не обязателен
+make test        # 52 юнит-теста; установленный agy не обязателен
 make install     # ставит ~/.local/bin/agy-region-fix и модуль в ~/.local/lib
 ```
 
@@ -172,7 +172,8 @@ cd ~/Проекты/antigravity-region-fix
 * `~/.local/opt/antigravity-app/Antigravity-x64/resources/bin/language_server`
   — Go-бэкенд приложения «Google Antigravity App» (версия берётся из
   `resources/app.asar`, 2.38+). Патчится гейт `hasValidAuth`
-  (`PersonalAuthValidator.Validate`).
+  (`PersonalAuthValidator.Validate`); сигнатура `hub` покрывает `language_server`
+  2.29–2.40+ (проверено на 2.40), а `hub-166` — новые сборки с NOP между `cmp` и `je`.
 * `~/.gemini/bin/agy` — hub-бэкенд, который использует расширение `agy`
   в Antigravity IDE (1.5.2). Патчатся оба гейта.
 
@@ -276,7 +277,7 @@ codesign --force --deep --sign - --options=0 /Applications/Antigravity.app
 подписанного бинарника.
 
 **Проверка сигнатур на Mac.** arm64-сигнатуры взяты из upstream, а затем
-подтверждены на Windows arm64 1.5.17 (PE), Linux arm64 и macOS arm64 1.5.25 и 1.5.31. На реальном
+подтверждены на Windows arm64 1.5.17 (PE), Linux arm64 и macOS arm64 1.5.25, 1.5.31 и 1.6.6. На реальном
 Apple Silicon запуск всё ещё не проверялся. Первый запуск на Mac:
 
 ```bash
@@ -314,7 +315,7 @@ py agy_region_fix.py --path "$env:USERPROFILE\.local\bin\agy.exe" status
 py agy_region_fix.py --path "C:\Tools\Antigravity\antigravity.exe" patch
 ```
 
-Что проверено на официальных сборках 1.5.17, 1.5.25 и 1.5.31 (`agy_cli_windows_x64.zip` и
+Что проверено на официальных сборках 1.5.17, 1.5.25, 1.5.31 и 1.6.6 (`agy_cli_windows_x64.zip` и
 `agy_cli_windows_arm64.zip` с GitHub Releases):
 
 * обе сигнатуры (`cli`, `hub`) находятся **ровно по одному разу** и в x64,
@@ -508,7 +509,7 @@ antigravity_patcher/
 ├── NOTICE                      # атрибуция upstream
 ├── README.md
 ├── ci/github-actions-tests.yml # готовый CI (включается вручную, см. шапку файла)
-└── tests/test_patcher.py       # 48 юнит-тестов
+└── tests/test_patcher.py       # 52 юнит-теста
 
 ~/.local/share/antigravity-region-fix/
 ├── backups/<имя>-<версия>-<sha12>.orig (+ .json)
@@ -823,7 +824,7 @@ tail -50 ~/.gemini/antigravity-cli/log/cli-*.log
   в этом проекте.
 * Официальное: [google-antigravity/antigravity-cli](https://github.com/google-antigravity/antigravity-cli),
   [antigravity.google/docs](https://antigravity.google/docs/).
-* Версии, на которых сверены сигнатуры: CLI 1.5.13–1.5.31 (Linux, macOS и
+* Версии, на которых сверены сигнатуры: CLI 1.5.13–1.6.6 (Linux, macOS и
   Windows, x64 и arm64), бэкенд IDE 1.5.2 и 1.5.20; приложение 2.29.0–2.40+
   (language_server).
 * В 1.5.25 и language_server 2.38.0 стек-смещение в `hasValidAuth` сдвинулось
@@ -834,3 +835,9 @@ tail -50 ~/.gemini/antigravity-cli/log/cli-*.log
   arm64-гейты сменили регистры (`w2`→`w3`, `w3`→`w4`). Добавлены отдельные
   сигнатуры `cli-arm64-31` и `hub-arm64-31`; старые сборки продолжают
   матчиться прежними.
+* В 1.6.6 x64-гейт `hasValidAuth` получил двухбайтовый NOP `66 90` между
+  `cmp` и `je` — для него добавлена отдельная сигнатура `hub-166` (патч
+  занимает все 8 байт). У arm64 сдвинулись только смещения стека (`ldr x26`
+  и `ldp x4,x5`), поэтому в `cli-arm64-31`/`hub-arm64-31` эти 4 байта стали
+  wildcard. Если найден CLI-гейт, но не найден hub-гейт, патчер сообщает
+  состояние `incomplete` и не записывает бинарник частично.

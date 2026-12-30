@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 TOOL = "antigravity-region-fix"
-TOOL_VERSION = "1.6.4"
+TOOL_VERSION = "1.6.5"
 MANIFEST_SCHEMA = 1
 
 # --------------------------------------------------------------------------
@@ -442,6 +442,16 @@ def _hub_x64_context(data: bytes, offset: int) -> bool:
     window = data[offset + 6:offset + 6 + 24]
     return b"\x48\x89\x50\x60" in window and b"\x48\x89\x50\x68" in window
 
+
+def _hub_x64_context_166(data: bytes, offset: int) -> bool:
+    """Контекст hub-гейта 1.6.6+ (cmp ; NOP 66 90 ; je ; записи +0x60/+0x68).
+
+    В 1.6.6 сохранения сдвинулись: первое на offset+16, второе на offset+28,
+    поэтому окно шире, чем у старого гейта.
+    """
+    window = data[offset + 8:offset + 44]
+    return b"\x48\x89\x50\x60" in window and b"\x48\x89\x50\x68" in window
+
 GATES: Tuple[Gate, ...] = (
     Gate(
         key="cli",
@@ -482,6 +492,24 @@ GATES: Tuple[Gate, ...] = (
         fix_offset=0,
         accept=_hub_x64_context,
         note="1.5.13–1.5.31, IDE 1.5.2, language_server 2.29–2.40",
+    ),
+    Gate(
+        key="hub-166",
+        label="IDE/hub auth validator (hasValidAuth, 1.6.6+)",
+        arch="x64",
+        # 1.6.6: между cmp и je компилятор вставил двухбайтовый NOP 66 90:
+        # cmp byte [rax+8],0 ; nop ; je ... ; mov [rax+0x60]...
+        # Патч занимает все 8 байт, включая NOP и условный переход.
+        original=[
+            Lit(b"\x80\x78\x08\x00\x66\x90\x74"), Wild(1),
+        ],
+        patched=[
+            Lit(b"\xc6\x40\x08\x01\x90\x90\x90\x90"),
+        ],
+        fix=b"\xc6\x40\x08\x01\x90\x90\x90\x90",
+        fix_offset=0,
+        accept=_hub_x64_context_166,
+        note="1.6.6+ (Linux/macOS/Windows x64)",
     ),
     Gate(
         key="cli-arm64",
@@ -530,35 +558,41 @@ GATES: Tuple[Gate, ...] = (
         key="cli-arm64-31",
         label="CLI eligibility screen (arm64, 1.5.31+)",
         arch="arm64",
-        # ldrb w3,[x0,#8] ; tbnz w3,#0 ; ldr x26,[sp] ; ldr x0,[x26] ; blr x0
+        # ldrb w3,[x0,#8] ; tbnz w3,#0 ; ldr x26,[sp,...] ; ldr x0,[x26] ; blr x0
+        # Смещение стека у ldr x26 меняется (1.5.31: [sp], 1.6.6: [sp,#0x168]).
         original=[
-            Lit(b"\x03\x20\x40\x39"),
-            Lit(b"\x63\x0f\x00\x37\xfa\xbb\x40\xf9\x40\x03\x40\xf9\x00\x00\x3f\xd6"),
+            Lit(b"\x03\x20\x40\x39\x63\x0f\x00\x37"),
+            Wild(4),
+            Lit(b"\x40\x03\x40\xf9\x00\x00\x3f\xd6"),
         ],
         patched=[
-            Lit(b"\x23\x00\x80\x52"),
-            Lit(b"\x63\x0f\x00\x37\xfa\xbb\x40\xf9\x40\x03\x40\xf9\x00\x00\x3f\xd6"),
+            Lit(b"\x23\x00\x80\x52\x63\x0f\x00\x37"),
+            Wild(4),
+            Lit(b"\x40\x03\x40\xf9\x00\x00\x3f\xd6"),
         ],
         fix=b"\x23\x00\x80\x52",
         fix_offset=0,
-        note="1.5.31: Linux/macOS/Windows arm64",
+        note="1.5.31–1.6.6: Linux/macOS/Windows arm64",
     ),
     Gate(
         key="hub-arm64-31",
         label="IDE/hub auth validator (arm64, 1.5.31+)",
         arch="arm64",
-        # ldrb w4,[x3,#8] ; tbz w4,#0 ; ldp x4,x5,[sp,#0x98] ; stp x4,x5,[x3,#0x60]
+        # ldrb w4,[x3,#8] ; tbz w4,#0 ; ldp x4,x5,[sp,...] ; stp x4,x5,[x3,#0x60]
+        # Смещение ldp меняется (1.5.31: #0x98, 1.6.6: #0xa8).
         original=[
-            Lit(b"\x64\x20\x40\x39"),
-            Lit(b"\xa4\x01\x00\x36\xe4\x97\x49\xa9\x64\x14\x06\xa9"),
+            Lit(b"\x64\x20\x40\x39\xa4\x01\x00\x36"),
+            Wild(4),
+            Lit(b"\x64\x14\x06\xa9"),
         ],
         patched=[
             Lit(b"\x24\x00\x80\x52\x64\x20\x00\x39"),
-            Lit(b"\xe4\x97\x49\xa9\x64\x14\x06\xa9"),
+            Wild(4),
+            Lit(b"\x64\x14\x06\xa9"),
         ],
         fix=b"\x24\x00\x80\x52\x64\x20\x00\x39",
         fix_offset=0,
-        note="1.5.31: Linux/macOS/Windows arm64",
+        note="1.5.31–1.6.6: Linux/macOS/Windows arm64",
     ),
 )
 
@@ -1027,11 +1061,23 @@ class Inspection:
         return [g for g in self.present if g.state in ("mixed", "ambiguous")]
 
     @property
+    def has_cli_gate(self) -> bool:
+        return any(g.gate.key == "cli" or g.gate.key.startswith("cli-")
+                   for g in self.present)
+
+    @property
+    def has_hub_gate(self) -> bool:
+        return any(g.gate.key == "hub" or g.gate.key.startswith("hub-")
+                   for g in self.present)
+
+    @property
     def overall(self) -> str:
         if not self.present:
             return "unsupported"
         if self.broken:
             return "broken"
+        if self.has_cli_gate and not self.has_hub_gate:
+            return "incomplete"
         if self.patched and not self.original:
             return "patched"
         if self.original and not self.patched:
@@ -1323,6 +1369,11 @@ def patch_one(path: Path, args: argparse.Namespace) -> int:
         err("это может быть новая версия CLI. Проверьте проект на обновление сигнатур.")
         return 2
 
+    if insp.overall == "incomplete":
+        err("найден CLI-гейт, но не найден hub-гейт — сигнатуры не совпали с новой версией")
+        err("запись отменена, чтобы не оставить бинарник частично пропатченным")
+        return 2
+
     if insp.overall == "patched":
         ok("уже пропатчено — повторная запись не требуется")
         if args.json:
@@ -1525,6 +1576,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "original": _c("не пропатчен", "33"),
             "patched": _c("пропатчен", "32"),
             "partial": _c("частично", "33"),
+            "incomplete": _c("неполный (нет hub-гейта)", "31"),
             "broken": _c("повреждён", "31"),
             "unsupported": _c("сигнатуры не найдены", "31"),
         }.get(insp.overall, insp.overall))
@@ -2337,6 +2389,7 @@ def _print_autopatch_targets(state: Dict[str, object]) -> None:
             "patched": "пропатчен",
             "original": _c("не пропатчен", "33"),
             "partial": _c("частично", "33"),
+            "incomplete": _c("неполный (нет hub-гейта)", "31"),
             "broken": _c("повреждён", "31"),
             "unsupported": _c("сигнатуры не найдены", "31"),
         }.get(insp.overall, insp.overall)
@@ -2445,9 +2498,13 @@ def autopatch_run(args: argparse.Namespace) -> int:
                 failures.pop(str(path), None)
                 continue
 
-            if insp.broken or not insp.present:
-                reason = ("смешанное состояние" if insp.broken
-                          else "сигнатуры гейта не найдены")
+            if insp.broken or not insp.present or insp.overall == "incomplete":
+                if insp.broken:
+                    reason = "смешанное состояние"
+                elif insp.overall == "incomplete":
+                    reason = "не найден hub-гейт"
+                else:
+                    reason = "сигнатуры гейта не найдены"
                 key = "%s:%s" % (reason, insp.sha256[:16])
                 if failures.get(str(path)) != key:
                     msg = ("%s %s (%s): %s. Похоже на новую версию — нужны свежие "

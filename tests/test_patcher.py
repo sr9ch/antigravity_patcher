@@ -52,8 +52,19 @@ CLI_SIG_31 = (
     b"\x48\x89\xc8\xe8\x99\xaa\xbb\xcc"
 )
 
+# 1.6.6: компилятор вставил NOP 66 90 между cmp и je.
+HUB_SIG_166 = (
+    b"\x80\x78\x08\x00\x66\x90\x74\x47"
+    b"\x48\x8b\x94\x24\x98\x00\x00\x00\x48\x89\x50\x60"
+    b"\x48\x8b\x94\x24\xa0\x00\x00\x00\x48\x89\x50\x68"
+)
+
 ARM_CLI_31 = bytes.fromhex("03204039630f0037fabb40f9400340f900003fd6")
 ARM_HUB_31 = bytes.fromhex("64204039a4010036e49749a9641406a9")
+
+# 1.6.6: у arm64 сдвинулись смещения стека у ldr x26 и ldp x4,x5.
+ARM_CLI_166 = bytes.fromhex("03204039630f0037fab740f9400340f900003fd6")
+ARM_HUB_166 = bytes.fromhex("64204039a4010036e4974aa9641406a9")
 
 
 def gate_states(data: bytes):
@@ -116,6 +127,19 @@ class GateScanTests(unittest.TestCase):
         after = {s.gate.key: s for s in gate_states(bytes(buf))}
         self.assertEqual(after["hub"].state, "patched")
 
+    def test_hub_166_nop_layout_is_patched(self):
+        data = b"\x00" * 16 + HUB_SIG_166 + b"\x00" * 16
+        states = {s.gate.key: s for s in gate_states(data)}
+        self.assertEqual(states["hub-166"].state, "original")
+        self.assertEqual(states["hub"].state, "absent")
+
+        buf = bytearray(data)
+        changed = fix.apply_gates(buf, list(states.values()))
+        self.assertEqual([c.gate.key for c in changed], ["hub-166"])
+        after = {s.gate.key: s for s in gate_states(bytes(buf))}
+        self.assertEqual(after["hub-166"].state, "patched")
+        self.assertEqual(after["hub"].state, "absent")
+
     def test_ambiguous_signature_rejected(self):
         data = b"\x00" * 4 + CLI_SIG + b"\x00" * 4 + CLI_SIG
         states = {s.gate.key: s for s in gate_states(data)}
@@ -136,6 +160,22 @@ class GateScanTests(unittest.TestCase):
     def test_unknown_binary_has_no_gates(self):
         states = gate_states(b"\x90" * 4096)
         self.assertTrue(all(s.state == "absent" for s in states))
+
+    def test_inspection_overall_cli_only_is_incomplete(self):
+        def gate(key, state="original"):
+            g = type("Gate", (), {"key": key})()
+            return type("GateState", (), {"gate": g, "state": state})()
+
+        def insp(*states):
+            return fix.Inspection(Path("x"), b"", object(), "test", list(states), "0")
+
+        self.assertEqual(insp(gate("cli")).overall, "incomplete")
+        self.assertEqual(insp(gate("cli"), gate("hub-166")).overall, "original")
+        self.assertEqual(insp(gate("cli"), gate("hub-166", "patched")).overall, "partial")
+        # App language_server: только hub-гейт, CLI-гейта нет
+        self.assertEqual(insp(gate("hub", "patched")).overall, "patched")
+        self.assertEqual(insp(gate("hub")).overall, "original")
+        self.assertEqual(insp(gate("hub-166")).overall, "original")
 
     def test_elf_parser_rejects_non_elf(self):
         with self.assertRaises(fix.UnsupportedBinary):
@@ -244,6 +284,19 @@ class MachOTests(unittest.TestCase):
 
     def test_arm64_1531_gates_roundtrip(self):
         blob = macho_thin(CPU_ARM64, b"\x00" * 8 + ARM_CLI_31 + b"\x00" * 8 + ARM_HUB_31)
+        info = fix.parse_binary(blob)
+        states = fix.scan_binary(info, blob)
+        found = {s.gate.key: s.state for s in states if s.state != "absent"}
+        self.assertEqual(found, {"cli-arm64-31": "original", "hub-arm64-31": "original"})
+
+        buf = bytearray(blob)
+        changed = fix.apply_gates(buf, states)
+        self.assertEqual({c.gate.key for c in changed}, {"cli-arm64-31", "hub-arm64-31"})
+        after = {s.gate.key: s.state for s in fix.scan_binary(info, bytes(buf)) if s.state != "absent"}
+        self.assertEqual(after, {"cli-arm64-31": "patched", "hub-arm64-31": "patched"})
+
+    def test_arm64_166_gates_roundtrip(self):
+        blob = macho_thin(CPU_ARM64, b"\x00" * 8 + ARM_CLI_166 + b"\x00" * 8 + ARM_HUB_166)
         info = fix.parse_binary(blob)
         states = fix.scan_binary(info, blob)
         found = {s.gate.key: s.state for s in states if s.state != "absent"}
@@ -537,6 +590,15 @@ class AutopatchRunTests(unittest.TestCase):
         self.assertEqual(self.patched, [])
         self.assertEqual(len(self.notified), 1)
 
+    def test_incomplete_notifies_without_patching(self):
+        state = {"targets": [str(self.target)], "failures": {}}
+        self.assertEqual(self._run("incomplete", state), 2)
+        self.assertEqual(self.patched, [])
+        self.assertEqual(len(self.notified), 1)
+        # повторный запуск с тем же sha не спамит
+        self._run("incomplete", state)
+        self.assertEqual(len(self.notified), 1)
+
 
 
 # --------------------------------------------------------------------------
@@ -590,11 +652,13 @@ class PeTests(unittest.TestCase):
         info = fix.parse_binary(data)
         states = fix.scan_binary(info, data)
         self.assertEqual({s.gate.key: s.state for s in states},
-                         {"cli": "original", "hub": "original"})
+                         {"cli": "original", "hub": "original", "hub-166": "absent"})
         buf = bytearray(data)
         changed = fix.apply_gates(buf, states)
         self.assertEqual({s.gate.key for s in changed}, {"cli", "hub"})
-        self.assertEqual({s.state for s in fix.scan_binary(info, bytes(buf))}, {"patched"})
+        after = {s.gate.key: s.state for s in fix.scan_binary(info, bytes(buf))
+                 if s.state != "absent"}
+        self.assertEqual(after, {"cli": "patched", "hub": "patched"})
 
 
 class WindowsAutopatchTests(unittest.TestCase):
